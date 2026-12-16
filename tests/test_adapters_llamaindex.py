@@ -1031,7 +1031,7 @@ def test_error_message_is_capped_when_no_policy_is_configured(_setup):
     h.on_event_start("query", {"query_str": "q"}, event_id="q")
     h.on_event_end("query", {"exception": RuntimeError("x" * 10000)}, "q")
     span = _spans(_setup)["llama_index.query"]
-    expected = "x" * _MAX_IO_BYTES + "...[truncated]"
+    expected = "x" * (_MAX_IO_BYTES - len("...[truncated]")) + "...[truncated]"
     assert span.status.description == expected
     events = [e for e in span.events if e.name == "exception"]
     assert events[0].attributes["exception.message"] == expected
@@ -1051,7 +1051,8 @@ def test_callback_error_message_is_capped_when_no_policy_is_configured(_setup):
     events = [e for e in span.events if e.name == "ragwatch.callback_error"]
     assert len(events) == 1
     assert (
-        events[0].attributes["error.message"] == "y" * _MAX_IO_BYTES + "...[truncated]"
+        events[0].attributes["error.message"]
+        == "y" * (_MAX_IO_BYTES - len("...[truncated]")) + "...[truncated]"
     )
 
 
@@ -1073,3 +1074,43 @@ def test_error_message_keeps_one_marker_when_policy_truncates(_setup, monkeypatc
     assert message.endswith("...[truncated]")
     assert message.count("...[truncated]") == 1
     assert not message.endswith("....[truncated]")
+
+
+def test_error_message_cap_counts_utf8_bytes(_setup):
+    from ragwatch.instrumentation.io_tracker import _MAX_IO_BYTES
+
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("\u0b15" * 3000)}, "q")
+    span = _spans(_setup)["llama_index.query"]
+    message = span.status.description
+    assert message.endswith("...[truncated]")
+    body = message.removesuffix("...[truncated]")
+    assert len(body.encode("utf-8")) <= _MAX_IO_BYTES
+    assert set(body) == {"\u0b15"}
+    events = [e for e in span.events if e.name == "exception"]
+    assert events[0].attributes["exception.message"] == message
+
+
+def test_error_message_is_redacted_when_policy_redacts_the_exception_key(
+    _setup, monkeypatch
+):
+    import ragwatch
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(
+            service_name="t",
+            attribute_policy=AttributePolicy(redact_keys=["exception"]),
+        ),
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("leak sk-abc123")}, "q")
+    span = _spans(_setup)["llama_index.query"]
+    assert "sk-abc123" not in (span.status.description or "")
+    events = [e for e in span.events if e.name == "exception"]
+    assert events[0].attributes["exception.message"] == "[REDACTED]"
