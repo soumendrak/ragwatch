@@ -18,6 +18,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 from opentelemetry import trace as otel_trace
 
 from ragwatch.instrumentation.attributes import safe_set_attribute
+from ragwatch.instrumentation.decorators import _effective_auto_track_io
 from ragwatch.instrumentation.semconv import (
     AGENT_ANSWER_LENGTH,
     AGENT_COMPLETION_STATUS,
@@ -60,6 +61,16 @@ _DEFAULT_CHUNK_CONTENT_CHARS = 600
 # ---------------------------------------------------------------------------
 # record_chunks
 # ---------------------------------------------------------------------------
+
+
+def _redact_chunk_content(key: str, content: str) -> str:
+    from ragwatch.instrumentation.attributes import _get_active_policy
+
+    policy = _get_active_policy()
+    if policy is None:
+        return content
+    redacted = policy.apply(key, content)
+    return redacted if isinstance(redacted, str) else content
 
 
 def record_chunks(
@@ -122,12 +133,14 @@ def record_chunks(
         pfx = f"{CHUNK_PREFIX}.{i}"
         content = getattr(doc, "page_content", "") or ""
         content = content.strip()
+        content = _redact_chunk_content(f"{pfx}.content", content)
         if len(content) > max_content_chars:
             content = content[:max_content_chars] + " …[truncated]"
 
         metadata = getattr(doc, "metadata", {}) or {}
 
-        safe_set_attribute(sp, f"{pfx}.content", content)
+        if _effective_auto_track_io(True):
+            safe_set_attribute(sp, f"{pfx}.content", content)
         safe_set_attribute(sp, f"{pfx}.score", round(float(score), 4))
         safe_set_attribute(sp, f"{pfx}.source", str(metadata.get("source", "")))
         safe_set_attribute(sp, f"{pfx}.parent_id", str(metadata.get("parent_id", "")))

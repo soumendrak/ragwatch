@@ -889,3 +889,369 @@ def test_decorator_scrubs_pydantic_result_as_structure(_setup, monkeypatch):
     value = _spans(_setup)["x"].attributes[OUTPUT_VALUE]
     assert "sk-secret" not in value
     assert "[REDACTED]" in value
+
+
+def _retrieve_with_secret(exporter, monkeypatch, **cfg):
+    import ragwatch
+
+    monkeypatch.setattr(
+        ragwatch, "_ACTIVE_CONFIG", RAGWatchConfig(service_name="t", **cfg)
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_end(
+        "retrieve", {"nodes": [_node("token sk-abc123 in doc", score=0.5)]}, "r"
+    )
+    return _spans(exporter)["llama_index.retrieve"]
+
+
+def test_chunk_content_is_redacted_by_policy_patterns(_setup, monkeypatch):
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    span = _retrieve_with_secret(
+        _setup,
+        monkeypatch,
+        attribute_policy=AttributePolicy(redact_patterns=["sk-[a-z0-9]+"]),
+    )
+    assert span.attributes["retrieval.chunk.0.content"] == "[REDACTED]"
+
+
+def test_chunk_content_is_omitted_when_io_tracking_is_off(_setup, monkeypatch):
+    span = _retrieve_with_secret(_setup, monkeypatch, global_auto_track_io=False)
+    assert "retrieval.chunk.0.content" not in span.attributes
+    assert span.attributes["retrieval.chunk.0.char_count"] == len(
+        "token sk-abc123 in doc"
+    )
+
+
+def _query_error(monkeypatch, **cfg):
+    import ragwatch
+
+    monkeypatch.setattr(
+        ragwatch, "_ACTIVE_CONFIG", RAGWatchConfig(service_name="t", **cfg)
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("leak sk-abc123")}, "q")
+
+
+def test_error_messages_are_scrubbed_in_status_and_events(_setup, monkeypatch):
+    from opentelemetry.trace import StatusCode
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    _query_error(
+        monkeypatch, attribute_policy=AttributePolicy(redact_patterns=["sk-[a-z0-9]+"])
+    )
+    span = _spans(_setup)["llama_index.query"]
+    assert span.status.status_code == StatusCode.ERROR
+    assert "sk-abc123" not in (span.status.description or "")
+    assert len(span.events) >= 1
+    for event in span.events:
+        for value in event.attributes.values():
+            assert "sk-abc123" not in str(value)
+
+
+def test_error_message_is_omitted_when_io_tracking_is_off(_setup, monkeypatch):
+    _query_error(monkeypatch, global_auto_track_io=False)
+    span = _spans(_setup)["llama_index.query"]
+    assert "sk-abc123" not in (span.status.description or "")
+    for event in span.events:
+        for value in event.attributes.values():
+            assert "sk-abc123" not in str(value)
+
+
+def test_callback_error_event_message_is_scrubbed(_setup, monkeypatch):
+    import ragwatch
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(
+            service_name="t",
+            attribute_policy=AttributePolicy(redact_patterns=["sk-[a-z0-9]+"]),
+        ),
+    )
+
+    class Bad:
+        def get_content(self):
+            raise ValueError("bad sk-abc123")
+
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "x"}, event_id="r")
+    h.on_event_end("retrieve", {"nodes": [SimpleNamespace(node=Bad(), score=0.5)]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    events = [e for e in span.events if e.name == "ragwatch.callback_error"]
+    assert len(events) == 1
+    assert "sk-abc123" not in events[0].attributes["error.message"]
+
+
+def test_callback_error_event_omits_message_when_io_tracking_is_off(
+    _setup, monkeypatch
+):
+    import ragwatch
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(service_name="t", global_auto_track_io=False),
+    )
+
+    class Bad:
+        def get_content(self):
+            raise ValueError("bad sk-abc123")
+
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "x"}, event_id="r")
+    h.on_event_end("retrieve", {"nodes": [SimpleNamespace(node=Bad(), score=0.5)]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    events = [e for e in span.events if e.name == "ragwatch.callback_error"]
+    assert len(events) == 1
+    assert "error.message" not in events[0].attributes
+    assert events[0].attributes[ERROR_TYPE] == "ValueError"
+
+
+def test_error_message_is_kept_when_no_policy_is_configured(_setup):
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("plain failure")}, "q")
+    span = _spans(_setup)["llama_index.query"]
+    assert span.status.description == "plain failure"
+    events = [e for e in span.events if e.name == "exception"]
+    assert events[0].attributes["exception.message"] == "plain failure"
+    assert events[0].attributes["exception.type"] == "RuntimeError"
+
+
+def test_error_message_is_capped_when_no_policy_is_configured(_setup):
+    from ragwatch.instrumentation.io_tracker import _MAX_IO_BYTES
+
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("x" * 10000)}, "q")
+    span = _spans(_setup)["llama_index.query"]
+    expected = "x" * (_MAX_IO_BYTES - len("...[truncated]")) + "...[truncated]"
+    assert span.status.description == expected
+    events = [e for e in span.events if e.name == "exception"]
+    assert events[0].attributes["exception.message"] == expected
+
+
+def test_callback_error_message_is_capped_when_no_policy_is_configured(_setup):
+    from ragwatch.instrumentation.io_tracker import _MAX_IO_BYTES
+
+    class Bad:
+        def get_content(self):
+            raise ValueError("y" * 10000)
+
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "x"}, event_id="r")
+    h.on_event_end("retrieve", {"nodes": [SimpleNamespace(node=Bad(), score=0.5)]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    events = [e for e in span.events if e.name == "ragwatch.callback_error"]
+    assert len(events) == 1
+    assert (
+        events[0].attributes["error.message"]
+        == "y" * (_MAX_IO_BYTES - len("...[truncated]")) + "...[truncated]"
+    )
+
+
+def test_error_message_keeps_one_marker_when_policy_truncates(_setup, monkeypatch):
+    import ragwatch
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(service_name="t", attribute_policy=AttributePolicy()),
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("\u0b15" * 3000)}, "q")
+    span = _spans(_setup)["llama_index.query"]
+    message = span.status.description
+    assert message.endswith("...[truncated]")
+    assert message.count("...[truncated]") == 1
+    assert not message.endswith("....[truncated]")
+
+
+def test_error_message_cap_counts_utf8_bytes(_setup):
+    from ragwatch.instrumentation.io_tracker import _MAX_IO_BYTES
+
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("\u0b15" * 3000)}, "q")
+    span = _spans(_setup)["llama_index.query"]
+    message = span.status.description
+    assert message.endswith("...[truncated]")
+    body = message.removesuffix("...[truncated]")
+    assert len(body.encode("utf-8")) <= _MAX_IO_BYTES
+    assert set(body) == {"\u0b15"}
+    events = [e for e in span.events if e.name == "exception"]
+    assert events[0].attributes["exception.message"] == message
+
+
+def test_error_message_is_redacted_when_policy_redacts_the_exception_key(
+    _setup, monkeypatch
+):
+    import ragwatch
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(
+            service_name="t",
+            attribute_policy=AttributePolicy(redact_keys=["exception"]),
+        ),
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": "q"}, event_id="q")
+    h.on_event_end("query", {"exception": RuntimeError("leak sk-abc123")}, "q")
+    span = _spans(_setup)["llama_index.query"]
+    assert "sk-abc123" not in (span.status.description or "")
+    events = [e for e in span.events if e.name == "exception"]
+    assert events[0].attributes["exception.message"] == "[REDACTED]"
+
+
+def _set_policy(monkeypatch, **policy_kwargs):
+    import ragwatch
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(
+            service_name="t", attribute_policy=AttributePolicy(**policy_kwargs)
+        ),
+    )
+
+
+def _error_outputs(exporter, span_name):
+    span = _spans(exporter)[span_name]
+    values = [span.status.description] if span.status.description else []
+    for event in span.events:
+        for key in ("exception.message", "error.message"):
+            if key in event.attributes:
+                values.append(event.attributes[key])
+    return values
+
+
+def _run_error_path(path, message):
+    h = RagWatchCallbackHandler()
+    if path == "end":
+        h.on_event_start("query", {"query_str": "q"}, event_id="q")
+        h.on_event_end("query", {"exception": RuntimeError(message)}, "q")
+        return "llama_index.query"
+    if path == "start":
+        h.on_event_start("query", {"query_str": "q"}, event_id="q")
+        h.on_event_start(
+            "exception",
+            {"exception": RuntimeError(message)},
+            event_id="x",
+            parent_id="q",
+        )
+        h.on_event_end("query", {}, "q")
+        return "llama_index.query"
+
+    class Bad:
+        def get_content(self):
+            raise ValueError(message)
+
+    h.on_event_start("retrieve", {"query_str": "x"}, event_id="r")
+    h.on_event_end("retrieve", {"nodes": [SimpleNamespace(node=Bad(), score=0.5)]}, "r")
+    return "llama_index.retrieve"
+
+
+_ERROR_PATHS = ["end", "start", "callback"]
+
+
+def _chunks_span(exporter):
+    from ragwatch.core.tracer import get_tracer
+
+    return get_tracer().start_span("chunks")
+
+
+class _ChunkDoc:
+    def __init__(self, content):
+        self.page_content = content
+        self.metadata = {}
+
+
+def test_long_error_message_is_redacted_by_the_exception_key_on_every_path(
+    _setup, monkeypatch
+):
+    _set_policy(monkeypatch, redact_keys=["exception"])
+    message = "sk-abc123 " + "x" * 5000
+    for path in _ERROR_PATHS:
+        name = _run_error_path(path, message)
+        values = _error_outputs(_setup, name)
+        assert len(values) >= 1, (path, values)
+        for value in values:
+            assert "sk-abc123" not in value, (path, value[:40])
+            assert value == "[REDACTED]", (path, value[:40])
+        _setup.clear()
+
+
+def test_error_message_is_redacted_by_the_error_key(_setup, monkeypatch):
+    _set_policy(monkeypatch, redact_keys=["error"])
+    for path in _ERROR_PATHS:
+        name = _run_error_path(path, "leak sk-abc123")
+        values = _error_outputs(_setup, name)
+        assert len(values) >= 1, (path, values)
+        for value in values:
+            assert value == "[REDACTED]", (path, value)
+        _setup.clear()
+
+
+def test_pattern_secret_across_the_error_cap_is_redacted(_setup, monkeypatch):
+    _set_policy(monkeypatch, redact_patterns=["sk-a{20}"])
+    message = "x" * 4070 + "sk-" + "a" * 20 + " tail"
+    name = _run_error_path("end", message)
+    for value in _error_outputs(_setup, name):
+        assert "sk-a" not in value, value[-40:]
+        assert value == "[REDACTED]"
+
+
+def test_error_message_of_exactly_the_byte_cap_is_kept(_setup):
+    from ragwatch.instrumentation.io_tracker import _MAX_IO_BYTES
+
+    message = "x" * _MAX_IO_BYTES
+    name = _run_error_path("end", message)
+    values = _error_outputs(_setup, name)
+    assert values[0] == message
+    assert values[1] == message
+
+
+def test_chunk_secret_across_the_content_cut_is_redacted(_setup, monkeypatch):
+    from ragwatch.instrumentation.helpers import record_chunks
+
+    _set_policy(monkeypatch, redact_patterns=["sk-a{20}"])
+    content = "x" * 590 + "sk-" + "a" * 20 + " tail"
+    span = _chunks_span(_setup)
+    record_chunks([(_ChunkDoc(content), 0.5)], span=span)
+    span.end()
+    stored = _spans(_setup)["chunks"].attributes["retrieval.chunk.0.content"]
+    assert "sk-" not in stored, stored[-40:]
+    assert stored == "[REDACTED]"
+
+
+def test_policy_byte_limit_truncates_error_message_on_every_path(_setup, monkeypatch):
+    _set_policy(monkeypatch, max_value_bytes=500)
+    ran = []
+    for path in _ERROR_PATHS:
+        ran.append(path)
+        name = _run_error_path(path, "y" * 600)
+        values = _error_outputs(_setup, name)
+        assert len(values) >= 1, (path, values)
+        for value in values:
+            assert value == "y" * 500 + "...[truncated]", (
+                path,
+                len(value),
+                value[-20:],
+            )
+        _setup.clear()
+    assert ran == ["end", "start", "callback"]
