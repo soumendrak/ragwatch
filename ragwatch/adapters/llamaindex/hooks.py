@@ -514,7 +514,11 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
                     {
                         "phase": phase,
                         ERROR_TYPE: type(exc).__name__,
-                        "error.message": str(exc),
+                        **(
+                            {"error.message": scrubbed}
+                            if (scrubbed := _scrub_message(str(exc))) is not None
+                            else {}
+                        ),
                     },
                 )
             except Exception:
@@ -523,9 +527,23 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
             raise exc
 
 
+def _scrub_message(message: str) -> Optional[str]:
+    if not _effective_auto_track_io(True):
+        return None
+    policy = _get_io_policy()
+    if policy is None:
+        return message
+    scrubbed = policy.apply("error.message", message)
+    return scrubbed if isinstance(scrubbed, str) else message
+
+
 def _record_error(span: Span, exc: BaseException) -> None:
-    span.set_status(StatusCode.ERROR, str(exc))
-    span.record_exception(exc)
+    message = _scrub_message(str(exc))
+    span.set_status(StatusCode.ERROR, message)
+    attributes = {"exception.type": type(exc).__name__}
+    if message is not None:
+        attributes["exception.message"] = message
+    span.add_event("exception", attributes)
     safe_set_attribute(span, ERROR_TYPE, type(exc).__name__)
 
 

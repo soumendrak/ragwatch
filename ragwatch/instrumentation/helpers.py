@@ -18,6 +18,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 from opentelemetry import trace as otel_trace
 
 from ragwatch.instrumentation.attributes import safe_set_attribute
+from ragwatch.instrumentation.decorators import _effective_auto_track_io
 from ragwatch.instrumentation.semconv import (
     AGENT_ANSWER_LENGTH,
     AGENT_COMPLETION_STATUS,
@@ -127,7 +128,8 @@ def record_chunks(
 
         metadata = getattr(doc, "metadata", {}) or {}
 
-        safe_set_attribute(sp, f"{pfx}.content", content)
+        if _effective_auto_track_io(True):
+            safe_set_attribute(sp, f"{pfx}.content", content)
         safe_set_attribute(sp, f"{pfx}.score", round(float(score), 4))
         safe_set_attribute(sp, f"{pfx}.source", str(metadata.get("source", "")))
         safe_set_attribute(sp, f"{pfx}.parent_id", str(metadata.get("parent_id", "")))
