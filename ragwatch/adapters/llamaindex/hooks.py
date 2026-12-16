@@ -195,7 +195,10 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
         if max_open_events < 1:
             raise ValueError("max_open_events must be at least 1")
         self.max_open_events = max_open_events
-        self.event_starts_to_ignore = tuple(event_starts_to_ignore or ())
+        self.event_starts_to_ignore: tuple = ()
+        self._ignored_starts = frozenset(
+            _value(e) for e in (event_starts_to_ignore or ())
+        )
         self.event_ends_to_ignore = tuple(event_ends_to_ignore or ())
         self._ignored_ends = frozenset(_value(e) for e in self.event_ends_to_ignore)
         # event_id → (span, event type, parent event_id, query string)
@@ -362,7 +365,11 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
     def _start(
         self, kind: str, payload: Dict[str, Any], event_id: str, parent_id: str
     ) -> None:
-        if kind in _DEFAULT_SKIPPED or kind in self._ignored_ends:
+        if (
+            kind in _DEFAULT_SKIPPED
+            or kind in self._ignored_ends
+            or kind in self._ignored_starts
+        ):
             # No span when its end will never arrive (LlamaIndex suppresses
             # on_event_end for event_ends_to_ignore); children re-parent.
             self._skipped[event_id] = parent_id

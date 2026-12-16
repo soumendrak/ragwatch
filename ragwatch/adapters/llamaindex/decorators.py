@@ -29,7 +29,8 @@ class _RecordNodes:
     def on_end(self, span: Any, result: Any, *, context=None) -> None:
         from ragwatch.adapters.llamaindex.hooks import record_nodes
 
-        record_nodes(span, result)
+        raw = result if context is None else context.raw_result
+        record_nodes(span, raw)
 
 
 class _StreamingSafeIO:

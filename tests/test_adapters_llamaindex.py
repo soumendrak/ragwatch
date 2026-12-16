@@ -994,3 +994,65 @@ def test_fallback_score_handles_node_embedding_shorter_than_query(_setup):
     h.on_event_end("retrieve", {"nodes": [node]}, "r")
     span = _spans(_setup)["llama_index.retrieve"]
     assert span.attributes["retrieval.chunk.0.score"] == 1.0
+
+
+def _retrieve_in_fresh_context(ignore):
+    import contextvars
+
+    callbacks = pytest.importorskip("llama_index.core.callbacks")
+    ex = InMemorySpanExporter()
+    configure_tracer(RAGWatchConfig(service_name="t", exporter=ex), _force_flush=True)
+    cm = callbacks.CallbackManager(
+        [RagWatchCallbackHandler(event_starts_to_ignore=ignore)]
+    )
+    q = cm.on_event_start("query", payload={"query_str": "q"})
+    t = cm.on_event_start("templating", parent_id=q)
+    fresh = contextvars.Context()
+    r = fresh.run(cm.on_event_start, "retrieve", parent_id=t)
+    fresh.run(cm.on_event_end, "retrieve", event_id=r, payload={"nodes": []})
+    cm.on_event_end("templating", event_id=t)
+    cm.on_event_end("query", event_id=q)
+    return {s.name: s for s in ex.get_finished_spans()}
+
+
+def test_child_of_a_start_ignored_event_joins_the_ancestor_trace():
+    spans = _retrieve_in_fresh_context(["templating"])
+    assert "llama_index.templating" not in spans
+    retrieve = spans["llama_index.retrieve"]
+    query = spans["llama_index.query"]
+    assert retrieve.parent is not None
+    assert retrieve.parent.span_id == query.context.span_id
+    assert retrieve.context.trace_id == query.context.trace_id
+
+
+def test_child_of_a_traced_middle_event_keeps_that_parent():
+    spans = _retrieve_in_fresh_context([])
+    retrieve = spans["llama_index.retrieve"]
+    assert retrieve.parent.span_id == spans["llama_index.templating"].context.span_id
+
+
+def test_retriever_decorator_records_nodes_before_result_transform(_setup):
+    from ragwatch.core.span_kinds import SpanKind
+    from ragwatch.instrumentation.result_transformers import (
+        get_default_transformer_registry,
+        reset_default_transformer_registry,
+    )
+
+    class ToCount:
+        span_kind = SpanKind.RETRIEVER
+
+        def transform(self, context):
+            return len(context.raw_result)
+
+    get_default_transformer_registry().register(ToCount())
+    try:
+
+        @retriever("transformed-r")
+        def find(q):
+            return [_node("a", score=0.5), _node("b", score=0.25)]
+
+        assert find("q") == 2
+    finally:
+        reset_default_transformer_registry()
+    span = _spans(_setup)["transformed-r"]
+    assert span.attributes[RETRIEVAL_CHUNKS_RETURNED] == 2
