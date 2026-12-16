@@ -531,10 +531,12 @@ def _scrub_message(message: str) -> Optional[str]:
     if not _effective_auto_track_io(True):
         return None
     policy = _get_io_policy()
-    if policy is None:
-        return message
-    scrubbed = policy.apply("error.message", message)
-    return scrubbed if isinstance(scrubbed, str) else message
+    if policy is not None:
+        applied = policy.apply("error.message", message)
+        message = applied if isinstance(applied, str) else message
+    if len(message) > _MAX_IO_BYTES:
+        message = message[:_MAX_IO_BYTES] + "...[truncated]"
+    return message
 
 
 def _record_error(span: Span, exc: BaseException) -> None:
