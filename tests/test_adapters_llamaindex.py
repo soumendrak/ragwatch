@@ -891,6 +891,277 @@ def test_decorator_scrubs_pydantic_result_as_structure(_setup, monkeypatch):
     assert "[REDACTED]" in value
 
 
+def test_tool_name_attribute_is_registered_in_semconv():
+    from ragwatch.instrumentation.semconv import (
+        STANDARD_ATTRIBUTES,
+        TOOL_NAME,
+        get_attribute_stability,
+    )
+
+    assert TOOL_NAME == "tool.name"
+    assert TOOL_NAME in STANDARD_ATTRIBUTES
+    assert get_attribute_stability("tool.name") == "standard"
+
+
+def test_retriever_decorator_records_node_with_score_results(_setup):
+    nodes = [_node("alpha text", score=0.9), _node("beta text", score=0.5)]
+
+    @retriever("nodes-r")
+    def find(q):
+        return nodes
+
+    assert find("hi") is nodes
+    attrs = _spans(_setup)["nodes-r"].attributes
+    assert attrs[RETRIEVAL_CHUNKS_RETURNED] == 2
+    assert attrs["retrieval.chunk.0.content"] == "alpha text"
+    assert attrs["retrieval.chunk.1.score"] == 0.5
+
+
+def test_retriever_decorator_ignores_results_that_are_not_nodes(_setup):
+    @retriever("plain-nodes-r")
+    def find(q):
+        return ["a", "b"]
+
+    find("hi")
+    assert RETRIEVAL_CHUNKS_RETURNED not in _spans(_setup)["plain-nodes-r"].attributes
+
+
+def test_handler_local_query_embedding_respects_dimension_cap(_setup):
+    from ragwatch import configure
+
+    configure(RAGWatchConfig(service_name="t", max_embedding_dims=2), _force_flush=True)
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0, 5.0, 5.0]]}, event_id="e")
+    assert h._query_embeddings["r"] == [1.0, 0.0]
+
+
+def test_ingestion_decorator_does_not_capture_output_by_default(_setup):
+    @ingestion("ing")
+    def run():
+        return [_node("doc")]
+
+    run()
+    span = _spans(_setup)["ing"]
+    assert OUTPUT_VALUE not in span.attributes
+
+
+def test_adapter_skips_completion_normalization_for_streaming_response():
+    class StreamingAgentChatResponse:
+        response = ""
+
+    assert (
+        LlamaIndexAdapter().normalize_result(StreamingAgentChatResponse(), None) is None
+    )
+
+
+def test_fallback_score_uses_equally_capped_node_embedding(_setup, monkeypatch):
+    import ragwatch
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(service_name="t", max_embedding_dims=2),
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0, 5.0]]}, event_id="e")
+    node = _node("doc", embedding=[1.0, 0.0, 5.0])
+    h.on_event_end("retrieve", {"nodes": [node]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    assert span.attributes["retrieval.chunk.0.score"] == 1.0
+
+
+def test_fallback_score_is_unchanged_when_dimensions_fit(_setup):
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0]]}, event_id="e")
+    node = _node("doc", embedding=[0.0, 1.0])
+    h.on_event_end("retrieve", {"nodes": [node]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    assert span.attributes["retrieval.chunk.0.score"] == 0.0
+
+
+def test_fallback_score_handles_node_embedding_shorter_than_query(_setup):
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0, 5.0]]}, event_id="e")
+    node = _node("doc", embedding=[1.0, 0.0])
+    h.on_event_end("retrieve", {"nodes": [node]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    assert span.attributes["retrieval.chunk.0.score"] == 1.0
+
+
+def _retrieve_in_fresh_context(ignore):
+    import contextvars
+
+    callbacks = pytest.importorskip("llama_index.core.callbacks")
+    ex = InMemorySpanExporter()
+    configure_tracer(RAGWatchConfig(service_name="t", exporter=ex), _force_flush=True)
+    cm = callbacks.CallbackManager(
+        [RagWatchCallbackHandler(event_starts_to_ignore=ignore)]
+    )
+    q = cm.on_event_start("query", payload={"query_str": "q"})
+    t = cm.on_event_start("templating", parent_id=q)
+    fresh = contextvars.Context()
+    r = fresh.run(cm.on_event_start, "retrieve", parent_id=t)
+    fresh.run(cm.on_event_end, "retrieve", event_id=r, payload={"nodes": []})
+    cm.on_event_end("templating", event_id=t)
+    cm.on_event_end("query", event_id=q)
+    return {s.name: s for s in ex.get_finished_spans()}
+
+
+def test_child_of_a_start_ignored_event_joins_the_ancestor_trace():
+    spans = _retrieve_in_fresh_context(["templating"])
+    assert "llama_index.templating" not in spans
+    retrieve = spans["llama_index.retrieve"]
+    query = spans["llama_index.query"]
+    assert retrieve.parent is not None
+    assert retrieve.parent.span_id == query.context.span_id
+    assert retrieve.context.trace_id == query.context.trace_id
+
+
+def test_child_of_a_traced_middle_event_keeps_that_parent():
+    spans = _retrieve_in_fresh_context([])
+    retrieve = spans["llama_index.retrieve"]
+    assert retrieve.parent.span_id == spans["llama_index.templating"].context.span_id
+
+
+def test_retriever_decorator_records_nodes_before_result_transform(_setup):
+    from ragwatch.core.span_kinds import SpanKind
+    from ragwatch.instrumentation.result_transformers import (
+        get_default_transformer_registry,
+        reset_default_transformer_registry,
+    )
+
+    class ToCount:
+        span_kind = SpanKind.RETRIEVER
+
+        def transform(self, context):
+            return len(context.raw_result)
+
+    get_default_transformer_registry().register(ToCount())
+    try:
+
+        @retriever("transformed-r")
+        def find(q):
+            return [_node("a", score=0.5), _node("b", score=0.25)]
+
+        assert find("q") == 2
+    finally:
+        reset_default_transformer_registry()
+    span = _spans(_setup)["transformed-r"]
+    assert span.attributes[RETRIEVAL_CHUNKS_RETURNED] == 2
+
+
+def test_retriever_decorator_does_not_consume_a_generator_result(_setup):
+    nodes = [_node("a", score=0.5), _node("b", score=0.25)]
+
+    @retriever("gen-r")
+    def find(q):
+        return (n for n in nodes)
+
+    result = find("q")
+    assert [n.node.get_content() for n in result] == ["a", "b"]
+
+
+def test_retriever_decorator_returns_an_infinite_generator_without_reading_it(_setup):
+    def infinite():
+        while True:
+            yield _node("a", score=0.5)
+
+    @retriever("inf-r")
+    def find(q):
+        return infinite()
+
+    result = find("q")
+    assert next(result).node.get_content() == "a"
+
+
+def test_only_retriever_decorators_record_node_results(_setup):
+    nodes = [_node("a", score=0.5)]
+
+    @ingestion("ing-nodes")
+    def ingest():
+        return list(nodes)
+
+    @query_engine("qe-nodes")
+    def query(q):
+        return list(nodes)
+
+    ingest()
+    query("q")
+    spans = _spans(_setup)
+    for name in ("ing-nodes", "qe-nodes"):
+        keys = [k for k in spans[name].attributes if k.startswith("retrieval.")]
+        assert keys == [], (name, keys)
+
+
+class StreamingAgentChatResponse:
+    def __init__(self, response, sources, is_done):
+        self.response = response
+        self.sources = sources
+        self.is_done = is_done
+
+
+def test_live_streaming_response_keeps_tool_calls_and_skips_completion():
+    raw = StreamingAgentChatResponse("", [SimpleNamespace(tool_name="search")], False)
+    norm = LlamaIndexAdapter().normalize_result(raw, None)
+    assert norm is not None
+    assert "agent_answer" not in norm
+    assert norm["tool_calls"] == [{"name": "search"}]
+
+
+def test_consumed_streaming_response_records_answer_and_tool_calls():
+    raw = StreamingAgentChatResponse(
+        "hello world", [SimpleNamespace(tool_name="search")], True
+    )
+    norm = LlamaIndexAdapter().normalize_result(raw, None)
+    assert norm is not None
+    assert norm["agent_answer"] == "hello world"
+    assert norm["is_fallback"] is False
+    assert norm["tool_calls"] == [{"name": "search"}]
+
+
+class _AsyncIterOneShotSync:
+    def __init__(self, items):
+        self._it = iter(items)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+    def __iter__(self):
+        return self._it
+
+
+def test_retriever_decorator_does_not_consume_an_async_iterator_result(_setup):
+    nodes = [_node("a", score=0.5), _node("b", score=0.25)]
+
+    @retriever("async-iter-r")
+    async def find(q):
+        return _AsyncIterOneShotSync(nodes)
+
+    result = asyncio.run(find("q"))
+    assert [n.node.get_content() for n in result] == ["a", "b"]
+
+
+def test_retriever_decorator_records_zero_for_an_empty_result(_setup):
+    @retriever("empty-r")
+    def find(q):
+        return []
+
+    find("q")
+    span = _spans(_setup)["empty-r"]
+    assert span.attributes[RETRIEVAL_CHUNKS_RETURNED] == 0
+
+
 def _retrieve_with_secret(exporter, monkeypatch, **cfg):
     import ragwatch
 
