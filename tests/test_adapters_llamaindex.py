@@ -891,6 +891,44 @@ def test_decorator_scrubs_pydantic_result_as_structure(_setup, monkeypatch):
     assert "[REDACTED]" in value
 
 
+def test_strict_mode_start_failure_ends_span_and_restores_context(_setup, monkeypatch):
+    import ragwatch
+    from opentelemetry import trace as otel_trace
+
+    class BadQuery:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        ragwatch, "_ACTIVE_CONFIG", RAGWatchConfig(service_name="t", strict_mode=True)
+    )
+    h = RagWatchCallbackHandler()
+    before = otel_trace.get_current_span().get_span_context().span_id
+    with pytest.raises(RuntimeError, match="boom"):
+        h.on_event_start("query", {"query_str": BadQuery()}, event_id="q")
+    assert otel_trace.get_current_span().get_span_context().span_id == before
+    assert "q" not in h._events
+    assert "llama_index.query" in _spans(_setup)
+    events = _spans(_setup)["llama_index.query"].events
+    assert [e.name for e in events] == ["ragwatch.callback_error"]
+    assert events[0].attributes["phase"] == "start"
+
+
+def test_non_strict_start_failure_keeps_span_open_for_its_end(_setup, monkeypatch):
+    import ragwatch
+
+    class BadQuery:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        ragwatch, "_ACTIVE_CONFIG", RAGWatchConfig(service_name="t", strict_mode=False)
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": BadQuery()}, event_id="q")
+    assert "q" in h._events
+
+
 def test_tool_name_attribute_is_registered_in_semconv():
     from ragwatch.instrumentation.semconv import (
         STANDARD_ATTRIBUTES,
