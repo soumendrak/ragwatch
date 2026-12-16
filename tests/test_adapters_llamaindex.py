@@ -1114,3 +1114,126 @@ def test_error_message_is_redacted_when_policy_redacts_the_exception_key(
     assert "sk-abc123" not in (span.status.description or "")
     events = [e for e in span.events if e.name == "exception"]
     assert events[0].attributes["exception.message"] == "[REDACTED]"
+
+
+def _set_policy(monkeypatch, **policy_kwargs):
+    import ragwatch
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(
+            service_name="t", attribute_policy=AttributePolicy(**policy_kwargs)
+        ),
+    )
+
+
+def _error_outputs(exporter, span_name):
+    span = _spans(exporter)[span_name]
+    values = [span.status.description] if span.status.description else []
+    for event in span.events:
+        for key in ("exception.message", "error.message"):
+            if key in event.attributes:
+                values.append(event.attributes[key])
+    return values
+
+
+def _run_error_path(path, message):
+    h = RagWatchCallbackHandler()
+    if path == "end":
+        h.on_event_start("query", {"query_str": "q"}, event_id="q")
+        h.on_event_end("query", {"exception": RuntimeError(message)}, "q")
+        return "llama_index.query"
+    if path == "start":
+        h.on_event_start("query", {"query_str": "q"}, event_id="q")
+        h.on_event_start(
+            "exception",
+            {"exception": RuntimeError(message)},
+            event_id="x",
+            parent_id="q",
+        )
+        h.on_event_end("query", {}, "q")
+        return "llama_index.query"
+
+    class Bad:
+        def get_content(self):
+            raise ValueError(message)
+
+    h.on_event_start("retrieve", {"query_str": "x"}, event_id="r")
+    h.on_event_end("retrieve", {"nodes": [SimpleNamespace(node=Bad(), score=0.5)]}, "r")
+    return "llama_index.retrieve"
+
+
+_ERROR_PATHS = ["end", "start", "callback"]
+
+
+def _chunks_span(exporter):
+    from ragwatch.core.tracer import get_tracer
+
+    return get_tracer().start_span("chunks")
+
+
+class _ChunkDoc:
+    def __init__(self, content):
+        self.page_content = content
+        self.metadata = {}
+
+
+def test_long_error_message_is_redacted_by_the_exception_key_on_every_path(
+    _setup, monkeypatch
+):
+    _set_policy(monkeypatch, redact_keys=["exception"])
+    message = "sk-abc123 " + "x" * 5000
+    for path in _ERROR_PATHS:
+        name = _run_error_path(path, message)
+        values = _error_outputs(_setup, name)
+        assert len(values) >= 1, (path, values)
+        for value in values:
+            assert "sk-abc123" not in value, (path, value[:40])
+            assert value == "[REDACTED]", (path, value[:40])
+        _setup.clear()
+
+
+def test_error_message_is_redacted_by_the_error_key(_setup, monkeypatch):
+    _set_policy(monkeypatch, redact_keys=["error"])
+    for path in _ERROR_PATHS:
+        name = _run_error_path(path, "leak sk-abc123")
+        values = _error_outputs(_setup, name)
+        assert len(values) >= 1, (path, values)
+        for value in values:
+            assert value == "[REDACTED]", (path, value)
+        _setup.clear()
+
+
+def test_pattern_secret_across_the_error_cap_is_redacted(_setup, monkeypatch):
+    _set_policy(monkeypatch, redact_patterns=["sk-a{20}"])
+    message = "x" * 4070 + "sk-" + "a" * 20 + " tail"
+    name = _run_error_path("end", message)
+    for value in _error_outputs(_setup, name):
+        assert "sk-a" not in value, value[-40:]
+        assert value == "[REDACTED]"
+
+
+def test_error_message_of_exactly_the_byte_cap_is_kept(_setup):
+    from ragwatch.instrumentation.io_tracker import _MAX_IO_BYTES
+
+    message = "x" * _MAX_IO_BYTES
+    name = _run_error_path("end", message)
+    values = _error_outputs(_setup, name)
+    assert values[0] == message
+    assert values[1] == message
+
+
+def test_chunk_secret_across_the_content_cut_is_redacted(_setup, monkeypatch):
+    from ragwatch.instrumentation.helpers import record_chunks
+
+    _set_policy(monkeypatch, redact_patterns=["sk-a{20}"])
+    content = "x" * 590 + "sk-" + "a" * 20 + " tail"
+    span = _chunks_span(_setup)
+    record_chunks([(_ChunkDoc(content), 0.5)], span=span)
+    span.end()
+    stored = _spans(_setup)["chunks"].attributes["retrieval.chunk.0.content"]
+    assert "sk-" not in stored, stored[-40:]
+    assert stored == "[REDACTED]"

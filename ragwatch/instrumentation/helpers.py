@@ -63,6 +63,16 @@ _DEFAULT_CHUNK_CONTENT_CHARS = 600
 # ---------------------------------------------------------------------------
 
 
+def _redact_chunk_content(key: str, content: str) -> str:
+    from ragwatch.instrumentation.attributes import _get_active_policy
+
+    policy = _get_active_policy()
+    if policy is None:
+        return content
+    redacted = policy.apply(key, content)
+    return redacted if isinstance(redacted, str) else content
+
+
 def record_chunks(
     results: Sequence[Tuple[Any, float]],
     *,
@@ -123,6 +133,7 @@ def record_chunks(
         pfx = f"{CHUNK_PREFIX}.{i}"
         content = getattr(doc, "page_content", "") or ""
         content = content.strip()
+        content = _redact_chunk_content(f"{pfx}.content", content)
         if len(content) > max_content_chars:
             content = content[:max_content_chars] + " …[truncated]"
 

@@ -537,11 +537,14 @@ def _scrub_message(message: str) -> Optional[str]:
 
 
 def _apply_policy_to_error_keys(policy: Any, message: str) -> str:
+    scrubbed = message
     for key in ("error.message", "exception.message"):
         applied = policy.apply(key, message)
-        if isinstance(applied, str) and applied != message:
-            return applied
-    return message
+        if applied == "[REDACTED]":
+            return "[REDACTED]"
+        if isinstance(applied, str):
+            scrubbed = applied
+    return scrubbed
 
 
 _TRUNCATION_MARKER = "...[truncated]"
