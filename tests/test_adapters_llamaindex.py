@@ -1125,3 +1125,38 @@ def test_consumed_streaming_response_records_answer_and_tool_calls():
     assert norm["agent_answer"] == "hello world"
     assert norm["is_fallback"] is False
     assert norm["tool_calls"] == [{"name": "search"}]
+
+
+class _AsyncIterOneShotSync:
+    def __init__(self, items):
+        self._it = iter(items)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+    def __iter__(self):
+        return self._it
+
+
+def test_retriever_decorator_does_not_consume_an_async_iterator_result(_setup):
+    nodes = [_node("a", score=0.5), _node("b", score=0.25)]
+
+    @retriever("async-iter-r")
+    async def find(q):
+        return _AsyncIterOneShotSync(nodes)
+
+    result = asyncio.run(find("q"))
+    assert [n.node.get_content() for n in result] == ["a", "b"]
+
+
+def test_retriever_decorator_records_zero_for_an_empty_result(_setup):
+    @retriever("empty-r")
+    def find(q):
+        return []
+
+    find("q")
+    span = _spans(_setup)["empty-r"]
+    assert span.attributes[RETRIEVAL_CHUNKS_RETURNED] == 0

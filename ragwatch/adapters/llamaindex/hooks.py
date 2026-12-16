@@ -174,7 +174,9 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
     """LlamaIndex callback handler that emits RAGWatch/OpenInference spans.
 
     Args:
-        event_starts_to_ignore: Event types LlamaIndex should not start.
+        event_starts_to_ignore: Event types that get no span. LlamaIndex still
+            sends their start, so children re-parent to the nearest traced
+            ancestor.
         event_ends_to_ignore: Event types whose end is suppressed; these get
             no span.
         max_open_events: Most events started outside ``start_trace`` that
