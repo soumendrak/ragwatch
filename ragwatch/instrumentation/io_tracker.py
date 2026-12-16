@@ -24,9 +24,30 @@ def _safe_serialize(value: Any) -> str:
         text = json.dumps(value, default=str)
     except (TypeError, ValueError, OverflowError):
         text = repr(value)
-    if len(text) > _MAX_IO_BYTES:
-        text = text[:_MAX_IO_BYTES] + "...[truncated]"
+    return _cap_utf8_bytes(text)
+
+
+_TRUNCATION_MARKER = "...[truncated]"
+
+
+def _utf8_size(char: str) -> int:
+    return len(char.encode("utf-8", "surrogatepass"))
+
+
+def _prefix_within(text: str, budget: int) -> str:
+    used = 0
+    for index, char in enumerate(text):
+        used += _utf8_size(char)
+        if used > budget:
+            return text[:index]
     return text
+
+
+def _cap_utf8_bytes(text: str) -> str:
+    if len(_prefix_within(text, _MAX_IO_BYTES)) == len(text):
+        return text
+    body = _prefix_within(text, _MAX_IO_BYTES - len(_TRUNCATION_MARKER))
+    return body + _TRUNCATION_MARKER
 
 
 def _get_io_policy():

@@ -33,7 +33,7 @@ from ragwatch.core.context import (
 )
 from ragwatch.instrumentation.decorators import _effective_auto_track_io
 from ragwatch.instrumentation.io_tracker import (
-    _MAX_IO_BYTES,
+    _cap_utf8_bytes,
     _get_io_policy,
     _safe_serialize,
 )
@@ -656,6 +656,4 @@ def _io_text(value: Any) -> str:
     if policy is not None:
         value = policy.scrub_io_payload(value)
     text = value if isinstance(value, str) else _safe_serialize(value)
-    if len(text) > _MAX_IO_BYTES:
-        text = text[:_MAX_IO_BYTES] + "...[truncated]"
-    return text
+    return _cap_utf8_bytes(text)
