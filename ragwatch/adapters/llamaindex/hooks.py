@@ -227,7 +227,11 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
             self._start(_value(event_type), payload or {}, event_id, parent_id)
         except Exception as exc:
             entry = self._events.get(event_id)
-            self._isolate("start", exc, entry[0] if entry else None)
+            try:
+                self._isolate("start", exc, entry[0] if entry else None)
+            finally:
+                if entry is not None and _is_strict_mode():
+                    self._finish(event_id)
         finally:
             if owner is None:
                 self._evict_untraced()

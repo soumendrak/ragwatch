@@ -889,3 +889,38 @@ def test_decorator_scrubs_pydantic_result_as_structure(_setup, monkeypatch):
     value = _spans(_setup)["x"].attributes[OUTPUT_VALUE]
     assert "sk-secret" not in value
     assert "[REDACTED]" in value
+
+
+def test_strict_mode_start_failure_ends_span_and_restores_context(_setup, monkeypatch):
+    import ragwatch
+    from opentelemetry import trace as otel_trace
+
+    class BadQuery:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        ragwatch, "_ACTIVE_CONFIG", RAGWatchConfig(service_name="t", strict_mode=True)
+    )
+    h = RagWatchCallbackHandler()
+    before = otel_trace.get_current_span().get_span_context().span_id
+    with pytest.raises(RuntimeError, match="boom"):
+        h.on_event_start("query", {"query_str": BadQuery()}, event_id="q")
+    assert otel_trace.get_current_span().get_span_context().span_id == before
+    assert "q" not in h._events
+    assert "llama_index.query" in _spans(_setup)
+
+
+def test_non_strict_start_failure_keeps_span_open_for_its_end(_setup, monkeypatch):
+    import ragwatch
+
+    class BadQuery:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        ragwatch, "_ACTIVE_CONFIG", RAGWatchConfig(service_name="t", strict_mode=False)
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("query", {"query_str": BadQuery()}, event_id="q")
+    assert "q" in h._events
