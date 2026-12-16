@@ -1237,3 +1237,21 @@ def test_chunk_secret_across_the_content_cut_is_redacted(_setup, monkeypatch):
     stored = _spans(_setup)["chunks"].attributes["retrieval.chunk.0.content"]
     assert "sk-" not in stored, stored[-40:]
     assert stored == "[REDACTED]"
+
+
+def test_policy_byte_limit_truncates_error_message_on_every_path(_setup, monkeypatch):
+    _set_policy(monkeypatch, max_value_bytes=500)
+    ran = []
+    for path in _ERROR_PATHS:
+        ran.append(path)
+        name = _run_error_path(path, "y" * 600)
+        values = _error_outputs(_setup, name)
+        assert len(values) >= 1, (path, values)
+        for value in values:
+            assert value == "y" * 500 + "...[truncated]", (
+                path,
+                len(value),
+                value[-20:],
+            )
+        _setup.clear()
+    assert ran == ["end", "start", "callback"]
