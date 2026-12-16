@@ -112,3 +112,64 @@ def test_safe_serialize_fallback():
 
     result = _safe_serialize(Unserializable())
     assert "Unserializable" in result
+
+
+class _EmojiRepr:
+    def __str__(self) -> str:
+        raise ValueError("not serializable")
+
+    def __repr__(self) -> str:
+        return "\U0001f600" * 5000
+
+
+def test_safe_serialize_caps_utf8_bytes_not_characters():
+    text = _safe_serialize(_EmojiRepr())
+    body = text.removesuffix("...[truncated]")
+    assert text.endswith("...[truncated]")
+    assert len(body.encode("utf-8")) <= _MAX_IO_BYTES
+    assert set(body) == {"\U0001f600"}
+
+
+def test_io_text_caps_utf8_bytes_of_non_ascii_strings():
+    from ragwatch.adapters.llamaindex.hooks import _io_text
+
+    text = _io_text("\U0001f600" * 4096)
+    body = text.removesuffix("...[truncated]")
+    assert text.endswith("...[truncated]")
+    assert len(body.encode("utf-8")) <= _MAX_IO_BYTES
+    assert set(body) == {"\U0001f600"}
+
+
+def test_io_text_keeps_non_ascii_strings_within_the_byte_cap():
+    from ragwatch.adapters.llamaindex.hooks import _io_text
+
+    value = "\u00e9" * 2048
+    assert _io_text(value) == value
+
+
+class _LoneSurrogateRepr:
+    def __str__(self) -> str:
+        raise ValueError("not serializable")
+
+    def __repr__(self) -> str:
+        return "\ud800" * 2000
+
+
+def test_safe_serialize_keeps_lone_surrogates_whole_when_capping():
+    text = _safe_serialize(_LoneSurrogateRepr())
+    body = text.removesuffix("...[truncated]")
+    assert text.endswith("...[truncated]")
+    assert set(body) == {"\ud800"}
+    assert len(body.encode("utf-8", "surrogatepass")) == _MAX_IO_BYTES - 1
+
+
+def test_io_text_boundary_is_exactly_the_byte_cap():
+    from ragwatch.adapters.llamaindex.hooks import _io_text
+
+    at_cap = "\U0001f600" * (_MAX_IO_BYTES // 4)
+    over_cap = at_cap + "a"
+    assert _io_text(at_cap) == at_cap
+    assert _io_text(over_cap) == at_cap + "...[truncated]"
+    ascii_at_cap = "a" * _MAX_IO_BYTES
+    assert _io_text(ascii_at_cap) == ascii_at_cap
+    assert _io_text(ascii_at_cap + "a") == ascii_at_cap + "...[truncated]"

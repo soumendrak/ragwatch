@@ -24,9 +24,19 @@ def _safe_serialize(value: Any) -> str:
         text = json.dumps(value, default=str)
     except (TypeError, ValueError, OverflowError):
         text = repr(value)
-    if len(text) > _MAX_IO_BYTES:
-        text = text[:_MAX_IO_BYTES] + "...[truncated]"
-    return text
+    return _cap_utf8_bytes(text)
+
+
+def _cap_utf8_bytes(text: str) -> str:
+    encoded = text.encode("utf-8", "surrogatepass")
+    if len(encoded) <= _MAX_IO_BYTES:
+        return text
+    kept = encoded[:_MAX_IO_BYTES]
+    while True:
+        try:
+            return kept.decode("utf-8", "surrogatepass") + "...[truncated]"
+        except UnicodeDecodeError:
+            kept = kept[:-1]
 
 
 def _get_io_policy():
