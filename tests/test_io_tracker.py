@@ -289,3 +289,14 @@ def test_cap_memory_stays_bounded_for_a_20_mb_input():
         tracemalloc.stop()
     assert out.endswith(_MARK)
     assert peak < 1_000_000, peak
+
+
+def test_policy_keeps_an_inner_marker_text_when_it_truncates():
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+
+    src = "log says ...[truncated] here; " + "ab" * 3000
+    out = AttributePolicy(max_value_bytes=4096).apply("user.note", src)
+    assert out.endswith(_MARK)
+    body = out[: -len(_MARK)]
+    assert src.startswith(body), body[:40]
+    assert "...[truncated] here; " in body
