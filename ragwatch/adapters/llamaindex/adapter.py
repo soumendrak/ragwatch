@@ -57,8 +57,9 @@ class LlamaIndexAdapter:
         """
         from ragwatch.adapters.llamaindex.hooks import _is_streaming
 
-        if _is_streaming(raw_result):
-            return None
+        provisional = _is_streaming(raw_result) and not getattr(
+            raw_result, "is_done", False
+        )
         if isinstance(raw_result, dict):
             answer = raw_result.get("response")
             tools = raw_result.get("tool_calls")
@@ -69,7 +70,7 @@ class LlamaIndexAdapter:
             tools = getattr(raw_result, "sources", None)
 
         norm: Dict[str, Any] = {}
-        if answer is not None:
+        if answer is not None and not provisional:
             norm["agent_answer"] = str(answer)
             norm["is_fallback"] = not norm["agent_answer"]
         if isinstance(tools, list) and tools:

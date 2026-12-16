@@ -1056,3 +1056,72 @@ def test_retriever_decorator_records_nodes_before_result_transform(_setup):
         reset_default_transformer_registry()
     span = _spans(_setup)["transformed-r"]
     assert span.attributes[RETRIEVAL_CHUNKS_RETURNED] == 2
+
+
+def test_retriever_decorator_does_not_consume_a_generator_result(_setup):
+    nodes = [_node("a", score=0.5), _node("b", score=0.25)]
+
+    @retriever("gen-r")
+    def find(q):
+        return (n for n in nodes)
+
+    result = find("q")
+    assert [n.node.get_content() for n in result] == ["a", "b"]
+
+
+def test_retriever_decorator_returns_an_infinite_generator_without_reading_it(_setup):
+    def infinite():
+        while True:
+            yield _node("a", score=0.5)
+
+    @retriever("inf-r")
+    def find(q):
+        return infinite()
+
+    result = find("q")
+    assert next(result).node.get_content() == "a"
+
+
+def test_only_retriever_decorators_record_node_results(_setup):
+    nodes = [_node("a", score=0.5)]
+
+    @ingestion("ing-nodes")
+    def ingest():
+        return list(nodes)
+
+    @query_engine("qe-nodes")
+    def query(q):
+        return list(nodes)
+
+    ingest()
+    query("q")
+    spans = _spans(_setup)
+    for name in ("ing-nodes", "qe-nodes"):
+        keys = [k for k in spans[name].attributes if k.startswith("retrieval.")]
+        assert keys == [], (name, keys)
+
+
+class StreamingAgentChatResponse:
+    def __init__(self, response, sources, is_done):
+        self.response = response
+        self.sources = sources
+        self.is_done = is_done
+
+
+def test_live_streaming_response_keeps_tool_calls_and_skips_completion():
+    raw = StreamingAgentChatResponse("", [SimpleNamespace(tool_name="search")], False)
+    norm = LlamaIndexAdapter().normalize_result(raw, None)
+    assert norm is not None
+    assert "agent_answer" not in norm
+    assert norm["tool_calls"] == [{"name": "search"}]
+
+
+def test_consumed_streaming_response_records_answer_and_tool_calls():
+    raw = StreamingAgentChatResponse(
+        "hello world", [SimpleNamespace(tool_name="search")], True
+    )
+    norm = LlamaIndexAdapter().normalize_result(raw, None)
+    assert norm is not None
+    assert norm["agent_answer"] == "hello world"
+    assert norm["is_fallback"] is False
+    assert norm["tool_calls"] == [{"name": "search"}]

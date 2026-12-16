@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Iterator
 from typing import Any, Callable, List, Optional, TypeVar
 
 from ragwatch.core.span_kinds import SpanKind
@@ -30,6 +31,8 @@ class _RecordNodes:
         from ragwatch.adapters.llamaindex.hooks import record_nodes
 
         raw = result if context is None else context.raw_result
+        if isinstance(raw, (Iterator, AsyncIterator)):
+            return
         record_nodes(span, raw)
 
 
