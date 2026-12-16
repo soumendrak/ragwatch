@@ -55,6 +55,10 @@ class LlamaIndexAdapter:
         - ``.sources`` (``ToolOutput`` list) → ``tool_calls``
         - dicts with ``response`` / ``tool_calls`` keys
         """
+        from ragwatch.adapters.llamaindex.hooks import _is_streaming
+
+        if _is_streaming(raw_result):
+            return None
         if isinstance(raw_result, dict):
             answer = raw_result.get("response")
             tools = raw_result.get("tool_calls")

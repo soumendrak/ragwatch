@@ -22,6 +22,16 @@ from ragwatch.instrumentation.span_hooks import SpanHook
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+class _RecordNodes:
+    def on_start(self, span: Any, args: tuple, kwargs: dict, *, context=None) -> None:
+        return None
+
+    def on_end(self, span: Any, result: Any, *, context=None) -> None:
+        from ragwatch.adapters.llamaindex.hooks import record_nodes
+
+        record_nodes(span, result)
+
+
 class _StreamingSafeIO:
     """Auto I/O tracking that never reads a streaming response.
 
@@ -34,6 +44,9 @@ class _StreamingSafeIO:
         if _effective_auto_track_io(True):
             track_input(span, args, kwargs)
 
+    def __init__(self, capture_output: bool = True) -> None:
+        self._capture_output = capture_output
+
     def on_end(self, span: Any, result: Any, *, context=None) -> None:
         from ragwatch.adapters.llamaindex.hooks import (
             _io_text,
@@ -41,7 +54,11 @@ class _StreamingSafeIO:
             _structured,
         )
 
-        if not _effective_auto_track_io(True) or _is_streaming(result):
+        if (
+            not self._capture_output
+            or not _effective_auto_track_io(True)
+            or _is_streaming(result)
+        ):
             return
         # Pydantic models / PydanticResponse are scrubbed as structures so
         # key-based redaction sees their fields.
@@ -60,8 +77,12 @@ def _make(kind: SpanKind, doc: str) -> Callable[..., Any]:
         span_hooks: Optional[List[SpanHook]] = None,
     ) -> F | Callable[[F], F]:
         hooks = list(span_hooks or [])
+        if kind is SpanKind.RETRIEVER:
+            hooks.append(_RecordNodes())
         if auto_track_io:
-            hooks.append(_StreamingSafeIO())
+            hooks.append(
+                _StreamingSafeIO(capture_output=kind is not SpanKind.EMBEDDING)
+            )
         options = dict(
             span_kind=kind,
             auto_track_io=False,  # handled by _StreamingSafeIO

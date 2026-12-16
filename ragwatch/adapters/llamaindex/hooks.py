@@ -41,6 +41,7 @@ from ragwatch.core.span_kinds import SpanKind
 from ragwatch.core.tracer import get_tracer
 from ragwatch.instrumentation.attributes import safe_set_attribute
 from ragwatch.instrumentation.embedding import (
+    max_embedding_dims,
     set_embedding_attributes,
     store_embedding_in_context,
 )
@@ -53,6 +54,7 @@ from ragwatch.instrumentation.semconv import (
     OPENINFERENCE_SPAN_KIND,
     OUTPUT_VALUE,
     RESPONSE_LENGTH,
+    TOOL_NAME,
 )
 from ragwatch.instrumentation.span_hooks import _is_strict_mode
 
@@ -398,7 +400,7 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
             tool = _payload(payload, "tool")
             name = getattr(tool, "name", None)
             if name:
-                safe_set_attribute(span, "tool.name", str(name))
+                safe_set_attribute(span, TOOL_NAME, str(name))
             args = _payload(payload, "function_call")
             if args is not None and track_io:
                 safe_set_attribute(span, INPUT_VALUE, _io_text(args))
@@ -475,7 +477,7 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
                 self._query_embeddings[ancestor] = None
                 clear_query_embedding()
                 return
-            embedding = list(embeddings[0])
+            embedding = list(embeddings[0])[: max_embedding_dims()]
             self._query_embeddings[ancestor] = embedding
             store_embedding_in_context(embedding)
 

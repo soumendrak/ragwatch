@@ -889,3 +889,68 @@ def test_decorator_scrubs_pydantic_result_as_structure(_setup, monkeypatch):
     value = _spans(_setup)["x"].attributes[OUTPUT_VALUE]
     assert "sk-secret" not in value
     assert "[REDACTED]" in value
+
+
+def test_tool_name_attribute_is_registered_in_semconv():
+    from ragwatch.instrumentation.semconv import (
+        STANDARD_ATTRIBUTES,
+        TOOL_NAME,
+        get_attribute_stability,
+    )
+
+    assert TOOL_NAME == "tool.name"
+    assert TOOL_NAME in STANDARD_ATTRIBUTES
+    assert get_attribute_stability("tool.name") == "standard"
+
+
+def test_retriever_decorator_records_node_with_score_results(_setup):
+    nodes = [_node("alpha text", score=0.9), _node("beta text", score=0.5)]
+
+    @retriever("nodes-r")
+    def find(q):
+        return nodes
+
+    assert find("hi") is nodes
+    attrs = _spans(_setup)["nodes-r"].attributes
+    assert attrs[RETRIEVAL_CHUNKS_RETURNED] == 2
+    assert attrs["retrieval.chunk.0.content"] == "alpha text"
+    assert attrs["retrieval.chunk.1.score"] == 0.5
+
+
+def test_retriever_decorator_ignores_results_that_are_not_nodes(_setup):
+    @retriever("plain-nodes-r")
+    def find(q):
+        return ["a", "b"]
+
+    find("hi")
+    assert RETRIEVAL_CHUNKS_RETURNED not in _spans(_setup)["plain-nodes-r"].attributes
+
+
+def test_handler_local_query_embedding_respects_dimension_cap(_setup):
+    from ragwatch import configure
+
+    configure(RAGWatchConfig(service_name="t", max_embedding_dims=2), _force_flush=True)
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0, 5.0, 5.0]]}, event_id="e")
+    assert h._query_embeddings["r"] == [1.0, 0.0]
+
+
+def test_ingestion_decorator_does_not_capture_output_by_default(_setup):
+    @ingestion("ing")
+    def run():
+        return [_node("doc")]
+
+    run()
+    span = _spans(_setup)["ing"]
+    assert OUTPUT_VALUE not in span.attributes
+
+
+def test_adapter_skips_completion_normalization_for_streaming_response():
+    class StreamingAgentChatResponse:
+        response = ""
+
+    assert (
+        LlamaIndexAdapter().normalize_result(StreamingAgentChatResponse(), None) is None
+    )
