@@ -909,6 +909,9 @@ def test_strict_mode_start_failure_ends_span_and_restores_context(_setup, monkey
     assert otel_trace.get_current_span().get_span_context().span_id == before
     assert "q" not in h._events
     assert "llama_index.query" in _spans(_setup)
+    events = _spans(_setup)["llama_index.query"].events
+    assert [e.name for e in events] == ["ragwatch.callback_error"]
+    assert events[0].attributes["phase"] == "start"
 
 
 def test_non_strict_start_failure_keeps_span_open_for_its_end(_setup, monkeypatch):
