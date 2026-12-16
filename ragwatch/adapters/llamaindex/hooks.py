@@ -113,6 +113,11 @@ class _Chunk:
         self.metadata = metadata
 
 
+def _fallback_cosine(query_embedding: List[float], node_embedding: Any) -> float:
+    dims = min(len(query_embedding), len(node_embedding))
+    return _cosine_similarity(list(query_embedding)[:dims], list(node_embedding)[:dims])
+
+
 def record_nodes(
     span: Span,
     nodes: Any,
@@ -151,9 +156,7 @@ def record_nodes(
             return
         # Keep the retriever's/reranker's scores; only fill the gaps.
         scores = [
-            s
-            if s is not None
-            else _cosine_similarity(query_embedding, n.node.embedding)
+            s if s is not None else _fallback_cosine(query_embedding, n.node.embedding)
             for n, s in zip(nodes, scores)
         ]
     results: List[Tuple[Any, float]] = [

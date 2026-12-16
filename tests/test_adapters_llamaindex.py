@@ -954,3 +954,43 @@ def test_adapter_skips_completion_normalization_for_streaming_response():
     assert (
         LlamaIndexAdapter().normalize_result(StreamingAgentChatResponse(), None) is None
     )
+
+
+def test_fallback_score_uses_equally_capped_node_embedding(_setup, monkeypatch):
+    import ragwatch
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(service_name="t", max_embedding_dims=2),
+    )
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0, 5.0]]}, event_id="e")
+    node = _node("doc", embedding=[1.0, 0.0, 5.0])
+    h.on_event_end("retrieve", {"nodes": [node]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    assert span.attributes["retrieval.chunk.0.score"] == 1.0
+
+
+def test_fallback_score_is_unchanged_when_dimensions_fit(_setup):
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0]]}, event_id="e")
+    node = _node("doc", embedding=[0.0, 1.0])
+    h.on_event_end("retrieve", {"nodes": [node]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    assert span.attributes["retrieval.chunk.0.score"] == 0.0
+
+
+def test_fallback_score_handles_node_embedding_shorter_than_query(_setup):
+    h = RagWatchCallbackHandler()
+    h.on_event_start("retrieve", {"query_str": "q"}, event_id="r")
+    h.on_event_start("embedding", {}, event_id="e", parent_id="r")
+    h.on_event_end("embedding", {"embeddings": [[1.0, 0.0, 5.0]]}, event_id="e")
+    node = _node("doc", embedding=[1.0, 0.0])
+    h.on_event_end("retrieve", {"nodes": [node]}, "r")
+    span = _spans(_setup)["llama_index.retrieve"]
+    assert span.attributes["retrieval.chunk.0.score"] == 1.0
