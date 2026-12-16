@@ -28,15 +28,12 @@ def _safe_serialize(value: Any) -> str:
 
 
 def _cap_utf8_bytes(text: str) -> str:
-    encoded = text.encode("utf-8", "surrogatepass")
-    if len(encoded) <= _MAX_IO_BYTES:
-        return text
-    kept = encoded[:_MAX_IO_BYTES]
-    while True:
-        try:
-            return kept.decode("utf-8", "surrogatepass") + "...[truncated]"
-        except UnicodeDecodeError:
-            kept = kept[:-1]
+    used = 0
+    for index, char in enumerate(text):
+        used += len(char.encode("utf-8", "surrogatepass"))
+        if used > _MAX_IO_BYTES:
+            return text[:index] + "...[truncated]"
+    return text
 
 
 def _get_io_policy():
