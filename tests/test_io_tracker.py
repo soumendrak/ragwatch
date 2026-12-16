@@ -208,3 +208,84 @@ def test_policy_path_keeps_exactly_one_truncation_marker(monkeypatch):
             assert value.endswith("...[truncated]"), (key, value[-20:])
             assert not value.endswith("....[truncated]"), (key, value[-20:])
             assert value.count("...[truncated]") == 1, (key, value[-20:])
+
+
+_MARK = "...[truncated]"
+
+
+def _stored_through_policy(value, limit):
+    import ragwatch
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+    from ragwatch.instrumentation.attributes import safe_set_attribute
+
+    previous = getattr(ragwatch, "_ACTIVE_CONFIG", None)
+    ragwatch._ACTIVE_CONFIG = RAGWatchConfig(
+        service_name="t", attribute_policy=AttributePolicy(max_value_bytes=limit)
+    )
+    try:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        span = provider.get_tracer("t").start_span("c")
+        safe_set_attribute(span, "input.value", value)
+        span.end()
+        return exporter.get_finished_spans()[0].attributes["input.value"]
+    finally:
+        ragwatch._ACTIVE_CONFIG = previous
+
+
+def _is_prefix_plus_one_marker(stored, source):
+    if not stored.endswith(_MARK):
+        return stored == source
+    body = stored[: -len(_MARK)]
+    return source.startswith(body) and _MARK not in body
+
+
+def test_custom_policy_limits_keep_one_marker_after_the_cap():
+    from ragwatch.adapters.llamaindex.hooks import _io_text
+
+    src = "ab" * 3000
+    for limit in (4083, 4086, 4095):
+        stored = _stored_through_policy(_io_text(src), limit)
+        assert _is_prefix_plus_one_marker(stored, src), (limit, stored[-24:])
+        assert stored.count(_MARK) == 1, (limit, stored[-24:])
+
+
+def test_every_policy_limit_stores_a_prefix_plus_one_marker():
+    from ragwatch.adapters.llamaindex.hooks import _io_text
+
+    sources = [
+        "ab" * 3000,
+        "\u0b15" * 3000,
+        "a" + "\U0001f600" * 2000,
+        _io_text("ab" * 3000),
+    ]
+    for source in sources:
+        capped = _io_text(source) if not source.endswith(_MARK) else source
+        for limit in range(1, 6001):
+            stored = _stored_through_policy(capped, limit)
+            assert _is_prefix_plus_one_marker(stored, source), (
+                limit,
+                stored[-24:],
+            )
+
+
+def test_cap_memory_stays_bounded_for_a_20_mb_input():
+    import tracemalloc
+
+    from ragwatch.instrumentation.io_tracker import _cap_utf8_bytes
+
+    big = "a" * (20 * 1024 * 1024)
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
+        out = _cap_utf8_bytes(big)
+        peak = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        tracemalloc.stop()
+    assert out.endswith(_MARK)
+    assert peak < 1_000_000, peak
