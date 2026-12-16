@@ -160,7 +160,8 @@ def test_safe_serialize_keeps_lone_surrogates_whole_when_capping():
     body = text.removesuffix("...[truncated]")
     assert text.endswith("...[truncated]")
     assert set(body) == {"\ud800"}
-    assert len(body.encode("utf-8", "surrogatepass")) == _MAX_IO_BYTES - 1
+    assert len(text.encode("utf-8", "surrogatepass")) <= _MAX_IO_BYTES
+    assert len(body.encode("utf-8", "surrogatepass")) % 3 == 0
 
 
 def test_io_text_boundary_is_exactly_the_byte_cap():
@@ -169,7 +170,41 @@ def test_io_text_boundary_is_exactly_the_byte_cap():
     at_cap = "\U0001f600" * (_MAX_IO_BYTES // 4)
     over_cap = at_cap + "a"
     assert _io_text(at_cap) == at_cap
-    assert _io_text(over_cap) == at_cap + "...[truncated]"
+    room = _MAX_IO_BYTES - len("...[truncated]")
+    assert _io_text(over_cap) == "😀" * (room // 4) + "...[truncated]"
     ascii_at_cap = "a" * _MAX_IO_BYTES
     assert _io_text(ascii_at_cap) == ascii_at_cap
-    assert _io_text(ascii_at_cap + "a") == ascii_at_cap + "...[truncated]"
+    assert _io_text(ascii_at_cap + "a") == "a" * room + "...[truncated]"
+    assert len(_io_text(ascii_at_cap + "a").encode()) == _MAX_IO_BYTES
+
+
+def test_policy_path_keeps_exactly_one_truncation_marker(monkeypatch):
+    import ragwatch
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+
+    from ragwatch.adapters.llamaindex.hooks import _io_text
+    from ragwatch.instrumentation.attribute_policy import AttributePolicy
+    from ragwatch.instrumentation.attributes import safe_set_attribute
+
+    monkeypatch.setattr(
+        ragwatch,
+        "_ACTIVE_CONFIG",
+        RAGWatchConfig(service_name="t", attribute_policy=AttributePolicy()),
+    )
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    cases = ["\u0b15" * 3000, "\u4e2d" * 3000, "a" + "\U0001f600" * 2000, "x" * 9000]
+    assert len(cases) == 4
+    for index, case in enumerate(cases):
+        span = provider.get_tracer("t").start_span(f"io-{index}")
+        safe_set_attribute(span, "input.value", _io_text(case))
+        safe_set_attribute(span, "output.value", _safe_serialize(_EmojiRepr()))
+        span.end()
+    for span in exporter.get_finished_spans():
+        for key in ("input.value", "output.value"):
+            value = span.attributes[key]
+            assert value.endswith("...[truncated]"), (key, value[-20:])
+            assert not value.endswith("....[truncated]"), (key, value[-20:])
+            assert value.count("...[truncated]") == 1, (key, value[-20:])

@@ -27,13 +27,27 @@ def _safe_serialize(value: Any) -> str:
     return _cap_utf8_bytes(text)
 
 
-def _cap_utf8_bytes(text: str) -> str:
+_TRUNCATION_MARKER = "...[truncated]"
+
+
+def _utf8_size(char: str) -> int:
+    return len(char.encode("utf-8", "surrogatepass"))
+
+
+def _prefix_within(text: str, budget: int) -> str:
     used = 0
     for index, char in enumerate(text):
-        used += len(char.encode("utf-8", "surrogatepass"))
-        if used > _MAX_IO_BYTES:
-            return text[:index] + "...[truncated]"
+        used += _utf8_size(char)
+        if used > budget:
+            return text[:index]
     return text
+
+
+def _cap_utf8_bytes(text: str) -> str:
+    if len(_prefix_within(text, _MAX_IO_BYTES)) == len(text):
+        return text
+    body = _prefix_within(text, _MAX_IO_BYTES - len(_TRUNCATION_MARKER))
+    return body + _TRUNCATION_MARKER
 
 
 def _get_io_policy():
