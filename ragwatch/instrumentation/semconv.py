@@ -27,6 +27,7 @@ LLM_TOKEN_COUNT_COMPLETION = SpanAttributes.LLM_TOKEN_COUNT_COMPLETION
 LLM_TOKEN_COUNT_TOTAL = SpanAttributes.LLM_TOKEN_COUNT_TOTAL
 INPUT_VALUE = SpanAttributes.INPUT_VALUE
 OUTPUT_VALUE = SpanAttributes.OUTPUT_VALUE
+TOOL_NAME = SpanAttributes.TOOL_NAME
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Tier 2 — RAGWatch stable attributes
@@ -121,6 +122,7 @@ STANDARD_ATTRIBUTES = frozenset(
         LLM_TOKEN_COUNT_TOTAL,
         INPUT_VALUE,
         OUTPUT_VALUE,
+        TOOL_NAME,
     }
 )
 

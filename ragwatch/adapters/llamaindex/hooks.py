@@ -42,6 +42,7 @@ from ragwatch.core.span_kinds import SpanKind
 from ragwatch.core.tracer import get_tracer
 from ragwatch.instrumentation.attributes import safe_set_attribute
 from ragwatch.instrumentation.embedding import (
+    max_embedding_dims,
     set_embedding_attributes,
     store_embedding_in_context,
 )
@@ -54,6 +55,7 @@ from ragwatch.instrumentation.semconv import (
     OPENINFERENCE_SPAN_KIND,
     OUTPUT_VALUE,
     RESPONSE_LENGTH,
+    TOOL_NAME,
 )
 from ragwatch.instrumentation.span_hooks import _is_strict_mode
 
@@ -112,6 +114,11 @@ class _Chunk:
         self.metadata = metadata
 
 
+def _fallback_cosine(query_embedding: List[float], node_embedding: Any) -> float:
+    dims = min(len(query_embedding), len(node_embedding))
+    return _cosine_similarity(list(query_embedding)[:dims], list(node_embedding)[:dims])
+
+
 def record_nodes(
     span: Span,
     nodes: Any,
@@ -150,9 +157,7 @@ def record_nodes(
             return
         # Keep the retriever's/reranker's scores; only fill the gaps.
         scores = [
-            s
-            if s is not None
-            else _cosine_similarity(query_embedding, n.node.embedding)
+            s if s is not None else _fallback_cosine(query_embedding, n.node.embedding)
             for n, s in zip(nodes, scores)
         ]
     results: List[Tuple[Any, float]] = [
@@ -170,7 +175,9 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
     """LlamaIndex callback handler that emits RAGWatch/OpenInference spans.
 
     Args:
-        event_starts_to_ignore: Event types LlamaIndex should not start.
+        event_starts_to_ignore: Event types that get no span. LlamaIndex still
+            sends their start, so children re-parent to the nearest traced
+            ancestor.
         event_ends_to_ignore: Event types whose end is suppressed; these get
             no span.
         max_open_events: Most events started outside ``start_trace`` that
@@ -191,7 +198,10 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
         if max_open_events < 1:
             raise ValueError("max_open_events must be at least 1")
         self.max_open_events = max_open_events
-        self.event_starts_to_ignore = tuple(event_starts_to_ignore or ())
+        self.event_starts_to_ignore: tuple = ()
+        self._ignored_starts = frozenset(
+            _value(e) for e in (event_starts_to_ignore or ())
+        )
         self.event_ends_to_ignore = tuple(event_ends_to_ignore or ())
         self._ignored_ends = frozenset(_value(e) for e in self.event_ends_to_ignore)
         # event_id → (span, event type, parent event_id, query string)
@@ -362,7 +372,11 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
     def _start(
         self, kind: str, payload: Dict[str, Any], event_id: str, parent_id: str
     ) -> None:
-        if kind in _DEFAULT_SKIPPED or kind in self._ignored_ends:
+        if (
+            kind in _DEFAULT_SKIPPED
+            or kind in self._ignored_ends
+            or kind in self._ignored_starts
+        ):
             # No span when its end will never arrive (LlamaIndex suppresses
             # on_event_end for event_ends_to_ignore); children re-parent.
             self._skipped[event_id] = parent_id
@@ -403,7 +417,7 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
             tool = _payload(payload, "tool")
             name = getattr(tool, "name", None)
             if name:
-                safe_set_attribute(span, "tool.name", str(name))
+                safe_set_attribute(span, TOOL_NAME, str(name))
             args = _payload(payload, "function_call")
             if args is not None and track_io:
                 safe_set_attribute(span, INPUT_VALUE, _io_text(args))
@@ -480,7 +494,7 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
                 self._query_embeddings[ancestor] = None
                 clear_query_embedding()
                 return
-            embedding = list(embeddings[0])
+            embedding = list(embeddings[0])[: max_embedding_dims()]
             self._query_embeddings[ancestor] = embedding
             store_embedding_in_context(embedding)
 
