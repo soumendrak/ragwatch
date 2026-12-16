@@ -34,6 +34,7 @@ from ragwatch.core.context import (
 from ragwatch.instrumentation.decorators import _effective_auto_track_io
 from ragwatch.instrumentation.io_tracker import (
     _MAX_IO_BYTES,
+    _cap_utf8_bytes,
     _get_io_policy,
     _safe_serialize,
 )
@@ -518,7 +519,11 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
                     {
                         "phase": phase,
                         ERROR_TYPE: type(exc).__name__,
-                        "error.message": str(exc),
+                        **(
+                            {"error.message": scrubbed}
+                            if (scrubbed := _scrub_message(str(exc))) is not None
+                            else {}
+                        ),
                     },
                 )
             except Exception:
@@ -527,9 +532,56 @@ class RagWatchCallbackHandler(_HandlerBase):  # type: ignore[misc,valid-type]
             raise exc
 
 
+def _scrub_message(message: str) -> Optional[str]:
+    if not _effective_auto_track_io(True):
+        return None
+    policy = _get_io_policy()
+    if policy is not None:
+        message = _apply_policy_to_error_keys(policy, message)
+    return _cap_utf8(message)
+
+
+def _apply_policy_to_error_keys(policy: Any, message: str) -> str:
+    scrubbed = message
+    for key in ("error.message", "exception.message"):
+        applied = policy.apply(key, message)
+        if applied == "[REDACTED]":
+            return "[REDACTED]"
+        if isinstance(applied, str):
+            scrubbed = applied
+    return scrubbed
+
+
+_TRUNCATION_MARKER = "...[truncated]"
+
+
+def _utf8_prefix(data: bytes, budget: int) -> bytes:
+    cut = data[:budget]
+    while cut:
+        try:
+            cut.decode("utf-8")
+            return cut
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return cut
+
+
+def _cap_utf8(message: str) -> str:
+    data = message.encode("utf-8", "replace")
+    if len(data) <= _MAX_IO_BYTES:
+        return message
+    body = message.removesuffix(_TRUNCATION_MARKER).encode("utf-8", "replace")
+    room = _MAX_IO_BYTES - len(_TRUNCATION_MARKER)
+    return _utf8_prefix(body, room).decode("utf-8") + _TRUNCATION_MARKER
+
+
 def _record_error(span: Span, exc: BaseException) -> None:
-    span.set_status(StatusCode.ERROR, str(exc))
-    span.record_exception(exc)
+    message = _scrub_message(str(exc))
+    span.set_status(StatusCode.ERROR, message)
+    attributes = {"exception.type": type(exc).__name__}
+    if message is not None:
+        attributes["exception.message"] = message
+    span.add_event("exception", attributes)
     safe_set_attribute(span, ERROR_TYPE, type(exc).__name__)
 
 
@@ -609,6 +661,4 @@ def _io_text(value: Any) -> str:
     if policy is not None:
         value = policy.scrub_io_payload(value)
     text = value if isinstance(value, str) else _safe_serialize(value)
-    if len(text) > _MAX_IO_BYTES:
-        text = text[:_MAX_IO_BYTES] + "...[truncated]"
-    return text
+    return _cap_utf8_bytes(text)

@@ -64,6 +64,9 @@ def validate_attribute_name(name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_TRUNCATION_MARKER = "...[truncated]"
+
+
 @dataclass
 class AttributePolicy:
     """Controls truncation, redaction, and cardinality of span attribute values.
@@ -144,6 +147,7 @@ class AttributePolicy:
 
         # Truncation
         if len(value.encode("utf-8", errors="replace")) > self.max_value_bytes:
+            value = value.removesuffix(_TRUNCATION_MARKER)
             # Truncate at character level (approximate) to stay under byte limit
             truncated = value[: self.max_value_bytes]
             while (
